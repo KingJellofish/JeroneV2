@@ -1,6 +1,7 @@
 #include "sensors.h"
 #include "usb.h"
 #include <stdio.h>
+#include <string.h>
 
 uint8_t mag[6];
 uint8_t gyro[6];
@@ -27,51 +28,95 @@ HAL_StatusTypeDef mag_status;
 HAL_StatusTypeDef gyro_status;
 HAL_StatusTypeDef accel_status;
 HAL_StatusTypeDef bar_status;
-/*
-HAL_StatusTypeDef BMP581_ReadPressure(uint8_t *data) {
-    uint8_t tx[5] = {0x20 | 0x80, 0, 0, 0, 0};
-    uint8_t rx[5] = {0};
+// ---------- LSM6DSL IMU: SPI1, CS on PA4 (IMU_CS) ----------
 
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-    HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&hspi1, tx, rx, sizeof(tx), 100);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
+HAL_StatusTypeDef LSM6DSL_ReadRegisters(uint8_t reg, uint8_t *data, uint8_t length) {
+    uint8_t tx[1 + LSM6DSL_MAX_READ] = {0};
+    uint8_t rx[1 + LSM6DSL_MAX_READ] = {0};
+
+    if (length == 0 || length > LSM6DSL_MAX_READ) {
+        return HAL_ERROR;
+    }
+    tx[0] = reg | 0x80; // MSB set = read
+
+    HAL_GPIO_WritePin(IMU_CS_PORT, IMU_CS_PIN, GPIO_PIN_RESET);
+    HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&hspi1, tx, rx, 1 + length, 100);
+    HAL_GPIO_WritePin(IMU_CS_PORT, IMU_CS_PIN, GPIO_PIN_SET);
 
     if (status == HAL_OK) {
-        data[0] = rx[2];
-        data[1] = rx[3];
-        data[2] = rx[4];
+        memcpy(data, &rx[1], length);
     }
+    return status;
+}
+
+HAL_StatusTypeDef LSM6DSL_WriteRegister(uint8_t reg, uint8_t value) {
+    uint8_t tx[2] = {reg & 0x7F, value};
+
+    HAL_GPIO_WritePin(IMU_CS_PORT, IMU_CS_PIN, GPIO_PIN_RESET);
+    HAL_StatusTypeDef status = HAL_SPI_Transmit(&hspi1, tx, sizeof(tx), 100);
+    HAL_GPIO_WritePin(IMU_CS_PORT, IMU_CS_PIN, GPIO_PIN_SET);
 
     return status;
+}
+
+HAL_StatusTypeDef LSM6DSL_Init(void) {
+    uint8_t value = 0;
+
+    // Enable SPI1 while CS is high so SCK reaches its idle level (high, mode 3)
+    // before the first transfer; otherwise that edge could count as a clock.
+    HAL_GPIO_WritePin(IMU_CS_PORT, IMU_CS_PIN, GPIO_PIN_SET);
+    __HAL_SPI_ENABLE(&hspi1);
+    HAL_Delay(20); // IMU boot time
+
+    if (LSM6DSL_ReadRegisters(0x0F, &value, 1) != HAL_OK || value != LSM6DSL_WHO_AM_I) {
+        return HAL_ERROR;
+    }
+
+    if (LSM6DSL_WriteRegister(0x12, 0x01) != HAL_OK) { // CTRL3_C: software reset
+        return HAL_ERROR;
+    }
+    HAL_Delay(10);
+
+    if (LSM6DSL_WriteRegister(0x12, shared_config1) != HAL_OK || // CTRL3_C
+        LSM6DSL_WriteRegister(0x13, 0x04) != HAL_OK ||           // CTRL4_C: disable I2C
+        LSM6DSL_WriteRegister(0x11, gyro_config1) != HAL_OK ||   // CTRL2_G
+        LSM6DSL_WriteRegister(0x10, accel_config1) != HAL_OK) {  // CTRL1_XL
+        return HAL_ERROR;
+    }
+
+    // Read back a register to confirm that writes are landing
+    if (LSM6DSL_ReadRegisters(0x12, &value, 1) != HAL_OK || value != shared_config1) {
+        return HAL_ERROR;
+    }
+    return HAL_OK;
+}
+
+// ---------- BMP581 barometer: I2C1 ----------
+
+HAL_StatusTypeDef BMP581_ReadPressure(uint8_t *data) {
+    return HAL_I2C_Mem_Read(&hi2c1, BMP581_I2C_ADDR, 0x20, I2C_MEMADD_SIZE_8BIT, data, 3, 100);
 }
 
 HAL_StatusTypeDef BMP581_ReadChipID(uint8_t *chip_id) {
-    uint8_t tx[3] = {0x01 | 0x80, 0, 0};
-    uint8_t rx[3] = {0};
-
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-    HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(&hspi1, tx, rx, sizeof(tx), 100);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-
-    if (status == HAL_OK) {
-        *chip_id = rx[2];
-    }
-
-    return status;
+    return HAL_I2C_Mem_Read(&hi2c1, BMP581_I2C_ADDR, 0x01, I2C_MEMADD_SIZE_8BIT, chip_id, 1, 100);
 }
 
 HAL_StatusTypeDef BMP581_WriteRegister(uint8_t reg, uint8_t data) {
-    uint8_t tx[2] = {reg, data};
-
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-
-    HAL_StatusTypeDef status = HAL_SPI_Transmit(&hspi1, tx, 2, 100);
-
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
-    
-    return status;
+    return HAL_I2C_Mem_Write(&hi2c1, BMP581_I2C_ADDR, reg, I2C_MEMADD_SIZE_8BIT, &data, 1, 100);
 }
-*/
+
+HAL_StatusTypeDef BMP581_Init(void) {
+    uint8_t chip_id = 0;
+
+    if (BMP581_ReadChipID(&chip_id) != HAL_OK || chip_id != BMP581_CHIP_ID) {
+        return HAL_ERROR;
+    }
+    if (BMP581_WriteRegister(0x36, 0x40) != HAL_OK) { // OSR_CONFIG: pressure enabled
+        return HAL_ERROR;
+    }
+    return BMP581_WriteRegister(0x37, 0x01); // ODR_CONFIG: normal mode
+}
+
 void Configure_Sensors() {
     // configure magnetometer
     HAL_I2C_Mem_Write(
@@ -120,41 +165,12 @@ void Configure_Sensors() {
         100 // timeout
     );
 
-    // configure gyro
-    HAL_I2C_Mem_Write(
-        &hi2c1, // I2C handle
-        0xD5, // I2C address
-        0x11, // CTRL2_G
-        I2C_MEMADD_SIZE_8BIT, // register size
-        &gyro_config1, // data to write
-        1, // length
-        100 // timeout
-    );
-
-    // configure accel
-    HAL_I2C_Mem_Write(
-        &hi2c1, // I2C handle
-        0xD5, // I2C address
-        0x10, // CTRL1_XL
-        I2C_MEMADD_SIZE_8BIT, // register size
-        &accel_config1, // data to write
-        1, // length
-        100 // timeout
-    );
-
-    // IMU shared config
-    HAL_I2C_Mem_Write(
-        &hi2c1, // I2C handle
-        0xD5, // I2C address
-        0x12, // CTRL3_C
-        I2C_MEMADD_SIZE_8BIT, // register size
-        &shared_config1, // data to write
-        1, // length
-        100 // timeout
-    );
-
-    BMP581_WriteRegister(0x36, 0x40);
-    BMP581_WriteRegister(0x37, 0x01);
+    if (LSM6DSL_Init() != HAL_OK) {
+        debug_print("IMU init failed\r\n");
+    }
+    if (BMP581_Init() != HAL_OK) {
+        debug_print("Barometer init failed\r\n");
+    }
 }
 
 void Run_Magnetometer() {
@@ -185,15 +201,7 @@ void Run_Magnetometer() {
 }
 
 void Run_Gyro() {
-    gyro_status = HAL_I2C_Mem_Read(
-        &hi2c1,
-        0xD5,
-        0x22,
-        I2C_MEMADD_SIZE_8BIT,
-        (uint8_t *)gyro,
-        6,
-        100
-    ) == HAL_OK ? 0 : -1;
+    gyro_status = LSM6DSL_ReadRegisters(0x22, gyro, 6) == HAL_OK ? 0 : -1;
     if (gyro_status != 0) {
         debug_print("Error reading gyro\r\n");
     } else {
@@ -216,15 +224,7 @@ void Run_Gyro() {
 }
 
 void Run_Accel() {
-    accel_status = HAL_I2C_Mem_Read(
-        &hi2c1,
-        0xD5,
-        0x28,
-        I2C_MEMADD_SIZE_8BIT,
-        (uint8_t *)accel,
-        6,
-        100
-    ) == HAL_OK ? 0 : -1;
+    accel_status = LSM6DSL_ReadRegisters(0x28, accel, 6) == HAL_OK ? 0 : -1;
     if (accel_status != 0) {
         debug_print("Error reading accel\r\n");
     } else {
@@ -252,10 +252,10 @@ void Run_Barometer() {
         debug_print("Error reading pressure sensor\r\n");
     } else {
         uint32_t raw_pressure = ((uint32_t)bar[2] << 16) | ((uint32_t)bar[1] << 8) | (uint32_t)bar[0];
-        uint16_t pressure_pa = (uint16_t)((raw_pressure / 64.0f) * 100); // pascals
+        uint32_t pressure_pa = raw_pressure / 64; // sensor outputs Pa * 64
 
-        char buffer[16];
-        snprintf(buffer, sizeof(buffer), "P: %d\r\n", pressure_pa);
+        char buffer[24];
+        snprintf(buffer, sizeof(buffer), "P: %lu\r\n", (unsigned long)pressure_pa);
         debug_print(buffer);
     }
 }

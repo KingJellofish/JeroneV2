@@ -5,17 +5,26 @@
 
 /*
 
-PWM1 - TIM1_CH3
-PWM2 - TIM1_CH2
-PWM3 - TIM1_CH1
-PWM4 - TIM3_CH4
+PWM1 - PA3 - TIM2_CH4
+PWM2 - PA2 - TIM2_CH3
+PWM3 - PA1 - TIM2_CH2
+PWM4 - PA0 - TIM2_CH1
 
 */
 
-extern TIM_HandleTypeDef htim1;
-extern TIM_HandleTypeDef htim3;
+#define DSHOT_BITRATE 300000U // 300000 = DSHOT300, 600000 = DSHOT600
+#define DSHOT_TIMER_CLOCK 96000000U // TIM2 clock (APB1 timer clock)
+#define DSHOT_BIT_TICKS (DSHOT_TIMER_CLOCK / DSHOT_BITRATE)
 
-HAL_StatusTypeDef Send_DSHOT_Packet(uint16_t speed, uint8_t motor);
+#define MOTOR_COUNT 4
+#define MOTOR_ARM_TIME_MS 3000U // send zero throttle this long so the ESCs arm
+#define MOTOR_TEST_THROTTLE 500U // used by Run_Motors on motor 1
+
+extern TIM_HandleTypeDef htim2;
+
+HAL_StatusTypeDef Motors_Init(void);
+// throttle[0] is motor 1. Each value is 0 (stop) or 48-2047.
+HAL_StatusTypeDef Send_DSHOT_Frame(const uint16_t throttle[MOTOR_COUNT]);
 void Run_Motors(void);
 
 #endif /* MOTOR_H */

@@ -1,117 +1,101 @@
 #include "motor.h"
-#include "radio.h"
-#include <inttypes.h>
-#include <stdio.h>
-#include <string.h>
 
-HAL_StatusTypeDef Send_DSHOT_Packet(uint16_t speed, uint8_t motor) {
-    static uint16_t dshot_buffer[4][16];
+#define DSHOT_BITS 16
+#define DSHOT_SLOTS (DSHOT_BITS + 2) // trailing zero slots hold the lines low after a frame
 
-    if (speed < 48 || speed > 2047 || motor < 1 || motor > 4) {
+#define DSHOT_BIT_1 ((DSHOT_BIT_TICKS * 3U) / 4U) // 75% high
+#define DSHOT_BIT_0 ((DSHOT_BIT_TICKS * 3U) / 8U) // 37.5% high
+
+// One row per bit, in register order CCR1..CCR4. On every TIM2 update event the
+// DMA burst loads one row, and the CCR preload applies it at the next update.
+static uint32_t dshot_buffer[DSHOT_SLOTS][MOTOR_COUNT];
+
+static uint32_t motors_start_tick = 0;
+static uint8_t motors_ready = 0;
+
+static uint16_t DSHOT_MakePacket(uint16_t speed) {
+    uint16_t value = speed << 1; // telemetry request bit = 0
+    uint16_t crc = (value ^ (value >> 4) ^ (value >> 8)) & 0x0F;
+
+    return (value << 4) | crc;
+}
+
+HAL_StatusTypeDef Motors_Init(void) {
+    static const uint32_t channels[MOTOR_COUNT] = {
+        TIM_CHANNEL_1, TIM_CHANNEL_2, TIM_CHANNEL_3, TIM_CHANNEL_4
+    };
+
+    __HAL_TIM_SET_AUTORELOAD(&htim2, DSHOT_BIT_TICKS - 1U);
+
+    // Compare values are 0 here, so the outputs stay low until a frame is sent
+    for (int i = 0; i < MOTOR_COUNT; i++) {
+        if (HAL_TIM_PWM_Start(&htim2, channels[i]) != HAL_OK) {
+            return HAL_ERROR;
+        }
+    }
+
+    motors_start_tick = HAL_GetTick();
+    motors_ready = 1;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef Send_DSHOT_Frame(const uint16_t throttle[MOTOR_COUNT]) {
+    if (!motors_ready) {
         return HAL_ERROR;
     }
 
-    uint16_t telemetry = 1u;
-
-    uint16_t value = (speed << 1) | telemetry;
-
-    uint16_t crc = (value ^ (value >> 4) ^ (value >> 8)) & 0x0F;
-
-    uint16_t packet = (value << 4) | crc;
-
-    for (int i = 0; i < 16; i++) {
-        if (packet & (1u << (15 - i))) {
-            dshot_buffer[motor - 1][i] = 213;
-        } else {
-            dshot_buffer[motor - 1][i] = 107;
+    // 1-47 are DSHOT commands, not throttle values
+    for (int m = 0; m < MOTOR_COUNT; m++) {
+        if (throttle[m] > 2047 || (throttle[m] > 0 && throttle[m] < 48)) {
+            return HAL_ERROR;
         }
     }
 
-    TIM_HandleTypeDef *timer;
-    uint32_t channel;
-
-    switch (motor) {
-        case 0x01:
-            timer = &htim1;
-            channel = TIM_CHANNEL_3;
-            break;
-        
-        case 0x02:
-            timer = &htim1;
-            channel = TIM_CHANNEL_2;
-            break;
-        
-        case 0x03:
-            timer = &htim1;
-            channel = TIM_CHANNEL_1;
-            break;
-
-        case 0x04:
-            timer = &htim3;
-            channel = TIM_CHANNEL_4;
-            break;
+    // Previous frame is still being sent
+    if (HAL_DMA_GetState(htim2.hdma[TIM_DMA_ID_UPDATE]) != HAL_DMA_STATE_READY) {
+        return HAL_BUSY;
     }
 
-    return HAL_TIM_PWM_Start_DMA(
-        timer,
-        channel,
-        (uint32_t*)dshot_buffer[motor - 1],
-        16
+    for (int m = 0; m < MOTOR_COUNT; m++) {
+        uint16_t packet = DSHOT_MakePacket(throttle[m]);
+        int column = MOTOR_COUNT - 1 - m; // motor 1 is on CH4 ... motor 4 is on CH1
+
+        for (int bit = 0; bit < DSHOT_BITS; bit++) {
+            dshot_buffer[bit][column] = (packet & (0x8000U >> bit)) ? DSHOT_BIT_1 : DSHOT_BIT_0;
+        }
+    }
+
+    return HAL_TIM_DMABurst_MultiWriteStart(
+        &htim2,
+        TIM_DMABASE_CCR1,
+        TIM_DMA_UPDATE,
+        &dshot_buffer[0][0],
+        TIM_DMABURSTLENGTH_4TRANSFERS,
+        DSHOT_SLOTS * MOTOR_COUNT
     );
-
-    /*
-    uint16_t packet = 0x00;
-    uint8_t telem = 0b10000;
-
-    packet = speed << 5;
-    packet &= telem;
-    
-    crc = (value ^ (value >> 4) ^ (value >> 8)) & 0x0F;
-
-    packet &= crc;
-
-    uint16_t dshot_buffer[16];
-
-    for (int i = 0; i < 16; i++) {
-        if (packet & (1 << (15 - i))) {
-            dshot_buffer[i] = 213;
-        } else {
-            dshot_buffer[i] = 107;
-        }
-    }
-
-    if (motor == 0x04) {
-        HAL_TIM_PWM_Start_DMA(
-            &tim3,
-            TIM_CHANNEL_4,
-            (uint32_t*)dshot_buffer,
-            16
-        );
-    } else {
-        uint32_t *channel;
-        if (motor == 0x01) {
-            channel = TIM_CHANNEL_3;
-        } else if (motor == 0x02) {
-            channel = TIM_CHANNEL_2;
-        } else if (motor == 0x03) {
-            channel = TIM_CHANNEL_1;
-        }
-        HAL_TIM_PWM_Start_DMA(
-            &htim1,
-            *channel,
-            (uint32_t*)dshot_buffer,
-            16
-        );
-    }
-    */
 }
 
+// Called by the HAL when the DMA finishes a frame. Turn off the update DMA request
+// so that no stale request is waiting when the next frame starts.
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+    if (htim->Instance == TIM2) {
+        HAL_TIM_DMABurst_WriteStop(htim, TIM_DMA_UPDATE);
+    }
+}
+
+// Call repeatedly. ESCs disarm if frames stop arriving.
 void Run_Motors() {
-    Send_DSHOT_Packet(500, 0x01);
-}
+    static uint32_t last_frame_tick = 0;
+    uint16_t throttle[MOTOR_COUNT] = {0};
+    uint32_t now = HAL_GetTick();
 
-#include "motor.h"
-#include "radio.h"
-#include <inttypes.h>
-#include <stdio.h>
-#include <string.h>
+    if (now == last_frame_tick) { // at most one frame per millisecond
+        return;
+    }
+    last_frame_tick = now;
+
+    if (now - motors_start_tick >= MOTOR_ARM_TIME_MS) {
+        throttle[0] = MOTOR_TEST_THROTTLE;
+    }
+    Send_DSHOT_Frame(throttle);
+}
