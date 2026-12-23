@@ -1,0 +1,7 @@
+# Build output
+Debug/
+Release/
+
+# Machine-specific
+.DS_Store
+.settings/language.settings.xml
