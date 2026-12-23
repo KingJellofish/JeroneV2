@@ -152,6 +152,12 @@ int main(void)
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 
+  Startup();
+  Configure_Sensors();
+  Configure_Radio(RX_MODE);
+  Configure_GPS();
+  Motors_Init();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -159,15 +165,13 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
-    /*
     Run_Magnetometer();
-    Run_Gyro();
-    Run_Accel();
-    Run_Barometer();
-    Run_Radio(RX_MODE);
-    Run_GPS();
-    Run_Motors();
-    */
+    //Run_Gyro();
+    //Run_Accel();
+    //Run_Barometer();
+    //Run_Radio(RX_MODE);
+    //Run_GPS();
+    //Run_Motors();
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
