@@ -44,6 +44,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define RADIO_MODE RX_MODE // RX_MODE = flight controller, TX_MODE = laptop transmitter board
 
 /* USER CODE END PD */
 
@@ -156,9 +157,11 @@ int main(void)
   Startup();
   Configure_Sensors();
   NRF_Probe();
-  Configure_Radio(RX_MODE);
+  Configure_Radio(RADIO_MODE);
   Configure_GPS();
-  Motors_Init();
+  if (RADIO_MODE == RX_MODE) {
+    Motors_Init(); // motor outputs stay off on the transmitter
+  }
 
   /* USER CODE END 2 */
 
@@ -171,9 +174,11 @@ int main(void)
     //Run_Gyro();
     //Run_Accel();
     //Run_Barometer();
-    Run_Radio(RX_MODE);
+    Run_Radio(RADIO_MODE);
     //Run_GPS();
-    Run_Motors();
+    if (RADIO_MODE == RX_MODE) {
+      Run_Motors();
+    }
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */

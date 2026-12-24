@@ -65,33 +65,37 @@ void NRF_WritePayload(uint8_t *buffer, uint8_t length) {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
 }
 
-void NRF_Transmit(uint8_t *buffer, uint8_t length) {
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+static void NRF_FlushTX(void) {
+    uint8_t command = 0xE1;
 
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
+    HAL_SPI_Transmit(&hspi3, &command, 1, HAL_MAX_DELAY);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
+}
+
+// Returns 1 if the receiver acknowledged the packet. length must be RADIO_PAYLOAD_SIZE,
+// because the receiver drops packets of any other size.
+uint8_t NRF_Transmit(uint8_t *buffer, uint8_t length) {
     NRF_ClearInterrupts();
     NRF_WritePayload(buffer, length);
 
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
-    HAL_Delay(1);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET); // CE high: send
+    uint8_t acked = NRF_WaitForTX();
     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
 
-    char print_buffer[35];
-    size_t pos = 0;
-
-    for (size_t i = 0; i < 16; ++i) {
-        pos += snprintf(print_buffer + pos, sizeof print_buffer - pos, "%02X", (unsigned)buffer[i]);
+    if (!acked) {
+        NRF_FlushTX(); // a failed packet stays queued and would go out late otherwise
     }
-
-    snprintf(print_buffer + pos, sizeof print_buffer - pos, "\r\n");
-    debug_print(print_buffer);
+    return acked;
 }
 
 uint8_t NRF_WaitForTX(void) {
     uint8_t status;
+    uint32_t start = HAL_GetTick();
 
     do {
         status = NRF_ReadRegister(0x07);
-    } while (!(status & (1 << 5)) && !(status & (1 << 4)));
+    } while (!(status & (1 << 5)) && !(status & (1 << 4)) && HAL_GetTick() - start < 50U);
 
     NRF_ClearInterrupts();
 
@@ -115,14 +119,18 @@ void NRF_ConfigureReceiver() {
 }
 
 void NRF_ConfigureTransmitter() {
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET); /* CE low until there is something to send */
     NRF_WriteRegister(0x00, 0x0E); // TX mode
     NRF_WriteRegister(0x01, 0x01);
     NRF_WriteRegister(0x03, 0x03);
-    NRF_WriteRegister(0x04, 0x23);
+    NRF_WriteRegister(0x04, 0x2F); // up to 15 retries, 750 us apart
     NRF_WriteRegister(0x05, 0x4C);
     NRF_WriteRegister(0x06, 0x06);
     NRF_WriteRegisterBytes(0x0A, rx_address, sizeof(rx_address));
     NRF_WriteRegisterBytes(0x10, tx_address, sizeof(tx_address));
+    NRF_FlushTX();
+    NRF_ClearInterrupts();
+    HAL_Delay(5); /* crystal start-up after PWR_UP */
 }
 
 void Configure_Radio(uint8_t mode) {
@@ -228,9 +236,34 @@ static void NRF_PrintReport(void) {
 /* "s1:0".."s3:1" from the remote: any switch at 1 = motors on, any at 0 = motors off. */
 static void Radio_HandleSwitch(const uint8_t *payload) {
     if (payload[0] != 's' || payload[1] < '1' || payload[1] > '3' || payload[2] != ':') return;
-    if (payload[4] != '\r') return;
+    if (payload[4] != '\r' && payload[4] != '\0') return; /* remote ends with \r, the TX board with \0 */
     if (payload[3] == '1') Motors_Set(true);
     else if (payload[3] == '0') Motors_Set(false);
+}
+
+/* Laptop -> USB -> radio. Sends one line, then reports back whether it was acknowledged. */
+static void Radio_SendCommand(void) {
+    char command[64];
+    char reply[112];
+
+    if (!receive_command(command, sizeof(command))) {
+        return;
+    }
+
+    size_t len = strlen(command);
+    if (len > RADIO_PAYLOAD_SIZE) {
+        snprintf(reply, sizeof(reply), "TX ERROR: over %u characters\r\n", RADIO_PAYLOAD_SIZE);
+    } else {
+        uint8_t payload[RADIO_PAYLOAD_SIZE] = {0}; /* zeros fill the unused bytes */
+        memcpy(payload, command, len);
+
+        if (NRF_Transmit(payload, sizeof(payload))) {
+            snprintf(reply, sizeof(reply), "TX OK: %s\r\n", command);
+        } else {
+            snprintf(reply, sizeof(reply), "TX FAILED, no reply from receiver: %s\r\n", command);
+        }
+    }
+    debug_print(reply);
 }
 
 void Run_Radio(uint8_t mode) {
@@ -249,24 +282,26 @@ void Run_Radio(uint8_t mode) {
         uint8_t status = NRF_ReadStatus();
         if ((status & 0x40U) != 0U) { // RX_DR
             while ((NRF_ReadRegister(0x17) & 0x01U) == 0U) { // RX FIFO not empty
-                uint8_t payload[16];
-                char line[56];
+                uint8_t payload[RADIO_PAYLOAD_SIZE];
+                char text[RADIO_PAYLOAD_SIZE + 1];
                 NRF_ReadPayload(payload, sizeof(payload));
                 // rx_packets++;
-                int len = 0;
-                while (len < (int)sizeof(payload) && payload[len] >= ' ' && payload[len] <= '~') len++;
-                snprintf(line, sizeof(line), "RX:%.*s\r\n", len, (const char *)payload);
 
-                Radio_HandleSwitch(payload); /* before printing, which can wait up to 20 ms */
-                debug_print(line);
+                // copy the printable part into a proper string, ending in '\0'
+                size_t len = 0;
+                while (len < sizeof(payload) && payload[len] >= ' ' && payload[len] <= '~') {
+                    text[len] = (char)payload[len];
+                    len++;
+                }
+                text[len] = '\0';
+
+                Radio_HandleSwitch(payload);
+                Motors_Command(text); // ignores anything that isn't a motor command
             }
             NRF_ClearInterrupts();
         }
     } else if (mode == TX_MODE) {
-        NRF_GenerateRandomPayload();
-        NRF_Transmit(tx_payload, 16);
-
-        HAL_Delay(500);
+        Radio_SendCommand();
     }
 }
 #include "radio.h"
