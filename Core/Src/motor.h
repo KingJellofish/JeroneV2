@@ -2,6 +2,7 @@
 #define MOTOR_H
 
 #include "main.h"
+#include <stdbool.h>
 
 /*
 
@@ -18,13 +19,17 @@ PWM4 - PA0 - TIM2_CH1
 
 #define MOTOR_COUNT 4
 #define MOTOR_ARM_TIME_MS 3000U // send zero throttle this long so the ESCs arm
-#define MOTOR_TEST_THROTTLE 500U // used by Run_Motors on motor 1
+#define MOTOR_TEST_THROTTLE 150U // 48-2047, about 5%
+#define MOTOR_TEST_COUNT 1 // 1 = motor 1 only, 4 = all motors
+#define MOTOR_MAX_RUN_MS 10000U // automatic stop after each ON
 
 extern TIM_HandleTypeDef htim2;
 
 HAL_StatusTypeDef Motors_Init(void);
 // throttle[0] is motor 1. Each value is 0 (stop) or 48-2047.
 HAL_StatusTypeDef Send_DSHOT_Frame(const uint16_t throttle[MOTOR_COUNT]);
+void Motors_Set(bool on);
+bool Motors_AreOn(void);
 void Run_Motors(void);
 
 #endif /* MOTOR_H */

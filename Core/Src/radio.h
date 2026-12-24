@@ -20,5 +20,6 @@ void NRF_ConfigureTransmitter(void);
 void Configure_Radio(uint8_t mode);
 void NRF_GenerateRandomPayload(void);
 void Run_Radio(uint8_t mode);
+uint8_t NRF_Probe(void);
 
 #endif /* RADIO_H */

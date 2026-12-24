@@ -23,6 +23,7 @@ HAL_StatusTypeDef BMP581_Init(void);
 HAL_StatusTypeDef BMP581_ReadPressure(uint8_t *data);
 HAL_StatusTypeDef BMP581_ReadChipID(uint8_t *chip_id);
 HAL_StatusTypeDef BMP581_WriteRegister(uint8_t reg, uint8_t data);
+HAL_StatusTypeDef I2C1_Recover(void);
 void Configure_Sensors(void);
 void Run_Magnetometer(void);
 void Run_Gyro(void);

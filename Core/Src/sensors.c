@@ -117,7 +117,118 @@ HAL_StatusTypeDef BMP581_Init(void) {
     return BMP581_WriteRegister(0x37, 0x01); // ODR_CONFIG: normal mode
 }
 
+// ---------- I2C1 bus recovery and diagnostics (SCL = PB6, SDA = PB7) ----------
+
+#define I2C1_SCL_PIN GPIO_PIN_6
+#define I2C1_SDA_PIN GPIO_PIN_7
+
+static char i2c_report[96] = "not run";
+
+// H = line is high even against the internal pull-down: free, external pull-up works
+// F = line only follows the internal pulls: no working external pull-up
+// L = line stays low even with the internal pull-up: something is holding it low
+static char I2C1_ProbeLine(uint16_t pin) {
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin = pin;
+    gpio.Mode = GPIO_MODE_INPUT;
+
+    gpio.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(GPIOB, &gpio);
+    HAL_Delay(2);
+    GPIO_PinState with_pulldown = HAL_GPIO_ReadPin(GPIOB, pin);
+
+    gpio.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOB, &gpio);
+    HAL_Delay(2);
+    GPIO_PinState with_pullup = HAL_GPIO_ReadPin(GPIOB, pin);
+
+    gpio.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOB, &gpio);
+
+    if (with_pulldown == GPIO_PIN_SET) {
+        return 'H';
+    }
+    return with_pullup == GPIO_PIN_SET ? 'F' : 'L';
+}
+
+// Clears a latched BUSY flag and frees a slave that is stuck partway through a byte
+HAL_StatusTypeDef I2C1_Recover(void) {
+    GPIO_InitTypeDef gpio = {0};
+
+    HAL_I2C_DeInit(&hi2c1);
+
+    // Probe with the GPS (same bus) held in reset, then running
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, GPIO_PIN_RESET);
+    HAL_Delay(10);
+    char scl_gps_reset = I2C1_ProbeLine(I2C1_SCL_PIN);
+    char sda_gps_reset = I2C1_ProbeLine(I2C1_SDA_PIN);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, GPIO_PIN_SET);
+    HAL_Delay(500);
+    char scl_before = I2C1_ProbeLine(I2C1_SCL_PIN);
+    char sda_before = I2C1_ProbeLine(I2C1_SDA_PIN);
+
+    // Nine clocks let a stuck slave finish its byte; then send a STOP
+    HAL_GPIO_WritePin(GPIOB, I2C1_SCL_PIN | I2C1_SDA_PIN, GPIO_PIN_SET);
+    gpio.Pin = I2C1_SCL_PIN | I2C1_SDA_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_OD;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &gpio);
+    for (int i = 0; i < 9; i++) {
+        HAL_GPIO_WritePin(GPIOB, I2C1_SCL_PIN, GPIO_PIN_RESET);
+        HAL_Delay(1);
+        HAL_GPIO_WritePin(GPIOB, I2C1_SCL_PIN, GPIO_PIN_SET);
+        HAL_Delay(1);
+    }
+    HAL_GPIO_WritePin(GPIOB, I2C1_SCL_PIN, GPIO_PIN_RESET);
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(GPIOB, I2C1_SDA_PIN, GPIO_PIN_RESET);
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(GPIOB, I2C1_SCL_PIN, GPIO_PIN_SET);
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(GPIOB, I2C1_SDA_PIN, GPIO_PIN_SET);
+    HAL_Delay(1);
+
+    char scl_after = I2C1_ProbeLine(I2C1_SCL_PIN);
+    char sda_after = I2C1_ProbeLine(I2C1_SDA_PIN);
+
+    HAL_StatusTypeDef status = HAL_I2C_Init(&hi2c1); // also resets the peripheral
+
+    // List the addresses that answer: mag 1E (1C if SA1 is low), GPS 42, baro 46 (47 if SDO is high)
+    int n = snprintf(i2c_report, sizeof(i2c_report), "SCL/SDA gps-reset:%c%c before:%c%c after:%c%c found:",
+                     scl_gps_reset, sda_gps_reset, scl_before, sda_before, scl_after, sda_after);
+    static const uint8_t addresses[] = {0x1C, 0x1E, 0x42, 0x46, 0x47};
+    for (size_t i = 0; i < sizeof(addresses); i++) {
+        if (HAL_I2C_IsDeviceReady(&hi2c1, addresses[i] << 1, 2, 10) == HAL_OK) {
+            n += snprintf(i2c_report + n, sizeof(i2c_report) - n, " %02X", addresses[i]);
+        }
+    }
+    return status;
+}
+
+// Prints at most once per second
+static void I2C1_PrintReport(void) {
+    static uint32_t last_tick = 0;
+    char buffer[200];
+
+    if (HAL_GetTick() - last_tick < 1000) {
+        return;
+    }
+    last_tick = HAL_GetTick();
+    snprintf(buffer, sizeof(buffer), "[I2C] %s | now SCL:%d SDA:%d busy:%d err:0x%02lX\r\n",
+             i2c_report,
+             (int)HAL_GPIO_ReadPin(GPIOB, I2C1_SCL_PIN),
+             (int)HAL_GPIO_ReadPin(GPIOB, I2C1_SDA_PIN),
+             __HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY) ? 1 : 0,
+             (unsigned long)HAL_I2C_GetError(&hi2c1));
+    debug_print(buffer);
+}
+
 void Configure_Sensors() {
+    if (I2C1_Recover() != HAL_OK) {
+        debug_print("I2C1 init failed\r\n");
+    }
+
     // configure magnetometer
     HAL_I2C_Mem_Write(
         &hi2c1, // I2C handle
@@ -168,9 +279,11 @@ void Configure_Sensors() {
     if (LSM6DSL_Init() != HAL_OK) {
         debug_print("IMU init failed\r\n");
     }
+    /*
     if (BMP581_Init() != HAL_OK) {
         debug_print("Barometer init failed\r\n");
     }
+    */
 }
 
 void Run_Magnetometer() {
@@ -185,6 +298,7 @@ void Run_Magnetometer() {
     ) == HAL_OK ? 0 : -1;
     if (mag_status != 0) {
         debug_print("Error reading magnetometer\r\n");
+        I2C1_PrintReport();
     } else {
         int16_t x = (int16_t)((mag[1] << 8) | mag[0]);
         int16_t y = (int16_t)((mag[3] << 8) | mag[2]);
@@ -250,6 +364,7 @@ void Run_Barometer() {
     bar_status = BMP581_ReadPressure(bar) == HAL_OK ? 0 : -1;
     if (bar_status != 0) {
         debug_print("Error reading pressure sensor\r\n");
+        I2C1_PrintReport();
     } else {
         uint32_t raw_pressure = ((uint32_t)bar[2] << 16) | ((uint32_t)bar[1] << 8) | (uint32_t)bar[0];
         uint32_t pressure_pa = raw_pressure / 64; // sensor outputs Pa * 64

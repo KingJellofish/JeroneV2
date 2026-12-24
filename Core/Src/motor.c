@@ -1,4 +1,5 @@
 #include "motor.h"
+#include "usb.h"
 
 #define DSHOT_BITS 16
 #define DSHOT_SLOTS (DSHOT_BITS + 2) // trailing zero slots hold the lines low after a frame
@@ -83,8 +84,33 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
     }
 }
 
-// Call repeatedly. ESCs disarm if frames stop arriving.
-void Run_Motors() {
+static bool motors_on = false;
+static uint32_t motors_on_tick = 0;
+
+bool Motors_AreOn(void) {
+    return motors_on;
+}
+
+// Off always works. On is refused until the ESC has had time to arm, so a switch
+// thrown too early can't start a motor later by itself.
+void Motors_Set(bool on) {
+    if (!on) {
+        motors_on = false;
+        debug_print("[MOTOR] OFF\r\n");
+        return;
+    }
+    if (!motors_ready || HAL_GetTick() - motors_start_tick < MOTOR_ARM_TIME_MS) {
+        debug_print("[MOTOR] still arming, ON ignored\r\n");
+        return;
+    }
+    motors_on = true;
+    motors_on_tick = HAL_GetTick();
+    debug_print("[MOTOR] ON\r\n");
+}
+
+// Call repeatedly, on or off. While off this sends zero throttle, which stops the
+// motors at once and keeps the ESC armed. If frames stop, AM32 cuts out after 0.5 s.
+void Run_Motors(void) {
     static uint32_t last_frame_tick = 0;
     uint16_t throttle[MOTOR_COUNT] = {0};
     uint32_t now = HAL_GetTick();
@@ -94,8 +120,17 @@ void Run_Motors() {
     }
     last_frame_tick = now;
 
-    if (now - motors_start_tick >= MOTOR_ARM_TIME_MS) {
-        throttle[0] = MOTOR_TEST_THROTTLE;
+    // The remote only sends on a change, so a lost link looks like silence.
+    // This limit stops the motors even if the OFF packet never arrives.
+    if (motors_on && now - motors_on_tick >= MOTOR_MAX_RUN_MS) {
+        debug_print("[MOTOR] time limit\r\n");
+        Motors_Set(false);
+    }
+
+    if (motors_on) {
+        for (int m = 0; m < MOTOR_TEST_COUNT; m++) {
+            throttle[m] = MOTOR_TEST_THROTTLE;
+        }
     }
     Send_DSHOT_Frame(throttle);
 }

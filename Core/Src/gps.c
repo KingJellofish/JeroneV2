@@ -124,7 +124,7 @@ void Run_GPS() {
 
         debug_print(buffer);
     }
-
+    /*
     static uint32_t last_status_tick = 0;
     if (HAL_GetTick() - last_status_tick >= 1000) {
         last_status_tick = HAL_GetTick();
@@ -149,6 +149,7 @@ void Run_GPS() {
                 (unsigned int)gps_last_rx_size, (int)gps_status);
         debug_print(status_buffer);
     }
+    */
 }
 #include "gps.h"
 #include "usb.h"
